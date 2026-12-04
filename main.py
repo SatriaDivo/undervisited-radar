@@ -23,7 +23,7 @@ import sys
 
 VISIT_FLOOR = 25000
 SETTLE_DAYS = 45
-FAV_FLOOR = 150
+FAV_FLOOR = 60
 MAX_PICKS = 10
 TARGET = 100000
 HORIZON = 30
@@ -167,6 +167,15 @@ def pick_count(games):
     return MAX_PICKS
 
 
+def spend(picks):
+    """Never spend fewer than two picks on a live week: the drift band reads a
+    quiet market as 'nothing is coming', but a real launch still shows in the
+    ranking, and two names cost little when the week is empty."""
+    if picks <= 0:
+        return 0
+    return max(2, picks)
+
+
 def features(game):
     """Shape, momentum and staying power for one candidate."""
     d = series(game)
@@ -233,7 +242,7 @@ def percentiles(values):
 
 def rank_snapshot(snapshot):
     games = snapshot.get("games") or []
-    picks = pick_count(games)
+    picks = spend(pick_count(games))
     if picks <= 0:
         return []
 
