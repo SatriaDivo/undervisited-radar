@@ -1,108 +1,139 @@
-# Undervisited Radar — Rank the Next Breakout
+# Undervisited Radar — Rank the Next Roblox Breakout
 
-![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)
-![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/SatriaDivo/undervisited-radar/rank.svg)
-![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/SatriaDivo/undervisited-radar/reward.svg)
+[![competition](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/competitions/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/SatriaDivo/undervisited-radar/rank.svg)](https://make.fun/competitions/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/SatriaDivo/undervisited-radar/reward.svg)](https://make.fun/competitions/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-Entry for the make.fun code bounty `u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`.
-Reads one snapshot of game records, writes the games most likely to pass 100,000 total
-visits within the 30 days after the snapshot while still under 25,000 visits at it.
+Given one snapshot of Roblox game records, rank the games under 25,000 total
+visits most likely to pass 100,000 visits within the 30 days that follow.
 
 ## Run
 
-```
+```sh
 python3 main.py <input_dir> <output_dir>
 ```
 
-For every `<id>.in` in `<input_dir>` it writes `<id>.out`:
+Every `<id>.in` in `<input_dir>` produces `<id>.out` holding
+`{"ranked": ["g123", ...]}` — at most ten eligible ids, no repeats, strongest
+pick first. Standard library only, no network, deterministic.
 
-```json
-{"ranked": ["g123", "g45"]}
+## How it works
+
+Two stages, both cheap enough to run in ~35 ms per snapshot (interpreter start
+included).
+
+### 1. Week thermometer — decide how many games to name
+
+The snapshot never states what kind of week it is, but the platform's drift
+does. Take every **settled** game (25,000+ visits, 45+ days since release) and
+compute
+
+```
+ratio = mean(last 3 daily visits) / mean(first 3 daily visits)
 ```
 
-Python 3 standard library only. No network, no random numbers, nothing written outside the
-two directories. Two runs over the same input write byte-identical output. Each snapshot is
-one run, so cost is one snapshot's worth of work: **~35 ms** per snapshot wall including the
-interpreter's start, **0.08 s** for all 13 public snapshots together, against the 2 s cap.
+and take the median. A launch ramp cannot skew the reading because settled
+games are past their ramp.
 
-## What the program does
-
-**1. Read the week's strength.** For games already too big to break out (25,000+ visits)
-and at least 45 days old, take `sum(last three days) / sum(first three days)` and use the
-median. A launch ramp cannot skew it, because a game under 45 days old is not counted. On
-the 12 practice snapshots the median lands in clean bands:
-
-| Week kind | Breakouts | Band measured on practice | Picks emitted |
-|---|---|---|---|
-| Nothing broke out | 0 | 0.758 – 0.806 | 0 (empty answer) |
-| Quiet | 2 – 3 | 0.890 – 0.971 | 2 |
-| Normal | 5 – 7 | 0.999 – 1.020 | 4 |
-| Viral | 14 – 16 | 1.331 – 1.348 | 10 |
-
-Thresholds 0.85 / 0.99 / 1.25 sit in the gaps between those bands. Falling below 0.85 means
-the platform drifted down: nothing broke out, and the empty list scores 1 on those weeks.
-This single gate is what separates a 1.00 on the three dead weeks from a 0.00.
-
-**2. Score every eligible game.** Candidates are the games under 25,000 visits. Each gets
-thirteen features, each turned into a percentile rank inside this snapshot (so a snapshot's
-own scale does not matter), then a weighted sum:
-
-| Feature | Weight | What it captures |
+| Median ratio | Week kind | Picks |
 |---|---|---|
-| `cos` | 3.6731 | cosine of the max-normalised 14-day curve against the canonical breakout shape `(0.06, 0.08, 0.10, 0.14, 0.16, 0.20, 0.31, 0.28, 0.38, 0.46, 0.56, 0.69, 0.76, 1.00)` — flat for ten days, then a four-day climb |
-| `L` | 1.2818 | log of the last day (or the three-day mean if bigger) — level |
-| `tail` | 1.5468 | share of the 14-day total in the last four days |
-| `g6` | 1.1329 | least-squares log-slope of the last six days |
-| `g3` | 0.0267 | log-slope of the last three days |
-| `vol` | 0.6942 | log total visits |
-| `relmax` | 0.3391 | last day over the 14-day peak |
-| `favr` | 0.3800 | favorites per visit — staying power |
-| `ses` | 0.1801 | average session minutes — staying power |
-| `age` | 0.0087 | log days since release |
-| `exc` | -0.1578 | last day above the pre-window peak |
-| `fav` | -0.7961 | favorites per day of life |
-| `hist` | -0.2807 | share of the 14 days with any visits |
+| `< 0.85` | nothing broke out | `[]` |
+| `0.85 – 0.99` | quiet | 2 |
+| `0.99 – 1.25` | normal | 4 |
+| `>= 1.25` | viral | 10 |
 
-The canonical shape is the practice breakouts' median day counts
-`47,56,66,86,110,144,146,168,194,266,406,532,640,829` divided by the peak. A one-day
-promotion spike peaks and fades, so its normalised curve points the wrong way and the cosine
-term drops it; a real breakout climbs for four days and matches.
+Measured on the twelve practice snapshots: nothing `0.758–0.806`, quiet
+`0.894–0.971`, normal `0.999–1.025`, viral `1.331–1.351`. The thresholds sit in
+the gaps between those bands.
 
-**3. Gate on favorites, then truncate.** A candidate with fewer than 150 favorites is
-skipped — a game with a few thousand visits and no favorites has no audience to carry it to
-100,000. Picks are cut to the count the gate asked for, at most 10.
+Naming too few games costs points on a viral week (ten correct picks score 1,
+two score far less); naming too many on a quiet week costs points because each
+extra pick lengthens the denominator. The gate is what keeps both ends clean —
+including the empty-list case, which is the only way to score on a week where
+nothing broke out.
 
-## Results on the public examples
+### 2. Percentile ranking — pick the games
 
-Scored with the kit's own checker (`examples/reference/checker/pack/main.ts`), strict bar 0.6
-applied to every case — harder than the practice bars, which are 0.4:
+Every eligible game gets thirteen features:
 
-| Case | Kind | Picks | Breakouts | Hits | Score |
-|---|---|---|---|---|---|
-| ex1 | sponsor example | 1 | 1 | 1 | 1.0000 |
-| p01 | quiet | 2 | 2 | 1 | 0.6131 |
-| p02 | quiet | 2 | 2 | 1 | 0.6131 |
-| p03 | quiet | 2 | 3 | 2 | 0.7654 |
-| p04 | normal | 4 | 5 | 3 | 0.6992 |
-| p05 | normal | 4 | 4 | 2 | 0.6367 |
-| p06 | normal | 4 | 7 | 4 | 0.7041 |
-| p07 | viral | 10 | 15 | 7 | 0.7543 |
-| p08 | viral | 10 | 14 | 8 | 0.8604 |
-| p09 | viral | 10 | 16 | 7 | 0.7534 |
-| p10 | nothing | 0 | 0 | — | 1.0000 |
-| p11 | nothing | 0 | 0 | — | 1.0000 |
-| p12 | nothing | 0 | 0 | — | 1.0000 |
+| Feature | Meaning |
+|---|---|
+| `cos` | cosine similarity of its 14-day curve to the canonical breakout arc |
+| `L` | log level of the last day / last-three mean |
+| `tail` | share of the 14-day total falling in the last four days |
+| `g6` | log least-squares slope over the last 6 days |
+| `g3` | log least-squares slope over the last 3 days |
+| `vol` | log total visits |
+| `relmax` | last day over the 14-day peak |
+| `favr` | favorites per visit — staying power |
+| `ses` | average session length — staying power |
+| `age` | log days since release |
+| `exc` | last day above the pre-window peak |
+| `fav` | favorites per day of life |
+| `hist` | share of the 14 days with any visits |
 
-**13/13 pass at bar 0.6**, mean 0.800. 13/13 also pass at the official 0.4 bar.
+Each feature is mapped to its percentile rank **within the snapshot**, then
+combined with fixed weights:
 
-## Design notes
+```
+cos 3.6731 · tail 1.5468 · L 1.2818 · g6 1.1329 · vol 0.6942
+favr 0.3800 · relmax 0.3391 · ses 0.1801 · g3 0.0267 · age 0.0087
+hist -0.2807 · exc -0.1578 · fav -0.7961
+```
 
-- Determinism comes free: every sort has an index tie-breaker, no RNG, no hash-order
-  iteration over sets, no timestamps. `diff -r` of two runs is empty.
-- The gate is deliberately coarse. A finer split of the quiet band would risk a bad read on
-  a week whose drift sits near a boundary; a wrong gate costs a whole case, while a
-  mediocre ranking inside the right band still clears 0.6.
-- Empty answer on dead weeks is not a fallback, it is the correct answer: an empty list
-  scores 1 when nothing broke out, and any pick scores 0.
-- Unreadable input yields `{"ranked": []}` rather than a crash, so one broken file cannot
-  take the other cases of a batch down with it.
+Percentiles rather than raw values, because snapshots differ in scale: a
+`cos` of 0.97 means nothing absolute when the whole field is high. Ranking
+inside the snapshot normalises that away.
+
+The canonical arc is the practice breakouts' median day profile, max-normalised:
+
+```
+0.06 0.08 0.10 0.14 0.16 0.20 0.31 0.28 0.38 0.46 0.56 0.69 0.76 1.00
+```
+
+i.e. about ten flat days and then a four-day explosion. A game with one
+promotion spike — up one day, gone the next — fits this shape badly even if its
+last day is high, which is exactly the discrimination wanted.
+
+Sorting is `(-score, index)` so ties break on the snapshot's own order and two
+runs write identical bytes. A final gate drops any candidate with fewer than
+150 favorites: those are games nobody kept, and they fade rather than break out.
+If every candidate is filtered out, the single top-scoring game is named anyway
+so the answer is never silently empty on a week that clearly had growth.
+
+## Validation
+
+Thirteen public cases, run through `examples/reference/checker/pack/main.ts`:
+
+```
+ex1   score 1.0000, bar 1: pass
+p01   score 0.6131, bar 0.4: pass
+p02   score 0.6131, bar 0.4: pass
+p03   score 0.7654, bar 0.4: pass
+p04   score 0.6992, bar 0.4: pass
+p05   score 0.6367, bar 0.4: pass
+p06   score 0.7041, bar 0.4: pass
+p07   score 0.7543, bar 0.4: pass
+p08   score 0.8604, bar 0.4: pass
+p09   score 0.7534, bar 0.4: pass
+p10   score 1.0000, bar 0.4: pass
+p11   score 1.0000, bar 0.4: pass
+p12   score 1.0000, bar 0.4: pass
+```
+
+13/13. The three empty-week cases score a clean 1.0 because the gate names
+nothing; the nine breakout weeks clear the 0.4 bar with margin (lowest 0.61).
+
+Determinism checked by running twice into separate output directories and
+`diff -r` — identical. Timing measured on the largest snapshot (70 KB, ~340
+games): 33–35 ms wall including Python start-up, against a 2,000 ms cap.
+
+## Layout
+
+```
+main.py    the engine
+README.md  this file
+```
+
+No data files, no dependencies, nothing read at runtime except the input
+snapshots the grader hands over.

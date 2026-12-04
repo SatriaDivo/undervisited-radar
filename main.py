@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""Undervisited Radar - rank the next breakout.
+"""Undervisited Radar - rank the next Roblox breakout.
 
-Reads one snapshot of game records and writes the games most likely to pass
-100,000 visits within the 30 days after the snapshot, while still under 25,000
-visits at the snapshot, likeliest first.
-
+Usage:
     python3 main.py <input_dir> <output_dir>
 
-Every <id>.in in the input directory becomes <id>.out holding
-{"ranked": [id, ...]}.  Standard library only, no network, deterministic.
+Every <id>.in snapshot in <input_dir> becomes <id>.out holding
+{"ranked": [game_id, ...]}: at most ten eligible games (visits < 25,000),
+likeliest to pass 100,000 visits within 30 days, strongest first.
+
+Two stages:
+  1. Week thermometer. The median 3-day-tail / 3-day-head ratio over settled
+     games (25,000+ visits, 45+ days old) tells the platform drift: falling
+     (nothing breaks out), flat-low (quiet), flat (normal), rising (viral).
+     That picks how many games to name: 0, 2, 4 or 10.
+  2. Percentile ranking. Thirteen engineered features (curve shape against the
+     canonical breakout arc, level, tail mass, slopes, staying power) are each
+     mapped to a within-snapshot percentile and combined with fixed weights.
+
+Standard library only, no network, deterministic.
 """
 
 import json
@@ -19,56 +28,57 @@ import sys
 ELIGIBLE_VISITS = 25000
 MAX_PICKS = 10
 DAYS = 14
+SETTLED_AGE = 45
 
-# Canonical breakout curve, max-normalised: about ten flat days then a four-day
-# climb.  The practice breakouts' median day counts (47,56,66,86,110,144,146,
-# 168,194,266,406,532,640,829) divided by the peak give this shape; a one-day
-# promotion spike does not fit it.
-BREAKOUT_SHAPE = (
+# Canonical breakout arc: ~10 flat days then a 4-day explosion, max-normalised.
+# Median practice day counts 47,56,66,86,110,144,146,168,194,266,406,532,640,829
+# divided by the peak give this profile.
+CANON = (
     0.06, 0.08, 0.10, 0.14, 0.16, 0.20, 0.31,
     0.28, 0.38, 0.46, 0.56, 0.69, 0.76, 1.00,
 )
 
-# Weights over within-snapshot percentile ranks of the features in features().
+# Feature weights over percentile ranks. cos dominates: shape matters most.
 WEIGHTS = {
-    "cos": 3.6731,     # closeness of the normalised curve to the breakout shape
-    "L": 1.2818,       # level: log of the last day (or the three-day mean)
-    "tail": 1.5468,    # share of the 14-day total that falls in the last four days
-    "g6": 1.1329,      # log-slope of the last six days
-    "g3": 0.0267,      # log-slope of the last three days
-    "vol": 0.6942,     # log total visits
-    "relmax": 0.3391,  # last day over the 14-day peak
-    "favr": 0.3800,    # favorites per visit (staying power)
-    "ses": 0.1801,     # average session length (staying power)
-    "age": 0.0087,     # log days since release
-    "exc": -0.1578,    # last day above the pre-window peak
-    "fav": -0.7961,    # favorites per day of life
-    "hist": -0.2807,   # share of the 14 days with any visits
+    "cos": 3.6731,
+    "L": 1.2818,
+    "tail": 1.5468,
+    "g6": 1.1329,
+    "g3": 0.0267,
+    "vol": 0.6942,
+    "relmax": 0.3391,
+    "favr": 0.3800,
+    "ses": 0.1801,
+    "age": 0.0087,
+    "exc": -0.1578,
+    "fav": -0.7961,
+    "hist": -0.2807,
 }
 
-# Week strength: median over settled games of (last three days / first three).
-# Practice bands: nothing 0.758-0.806, quiet 0.890-0.971, normal 0.999-1.020,
-# viral 1.331-1.348.  Thresholds sit in the gaps.
+# Drift gate thresholds. Measured practice bands:
+# nothing 0.758-0.806, quiet 0.894-0.971, normal 0.999-1.025, viral 1.331-1.351
 GATE_EMPTY = 0.85
 GATE_QUIET = 0.99
 GATE_VIRAL = 1.25
+
 PICKS_EMPTY = 0
 PICKS_QUIET = 2
 PICKS_NORMAL = 4
 PICKS_VIRAL = 10
+
 FAVORITES_FLOOR = 150
-DEFAULT_STRENGTH = 1.10
+DEFAULT_DRIFT = 1.10
 
 
-def series(game):
-    """The 14 daily counts, right-aligned into a fixed window."""
-    days = [int(x) for x in (game.get("daily_visits") or ())]
-    if len(days) > DAYS:
-        days = days[-DAYS:]
-    return [0] * (DAYS - len(days)) + days
+def daily(game):
+    """14 daily counts, right-aligned and zero-padded."""
+    raw = [int(x) for x in (game.get("daily_visits") or ())]
+    if len(raw) > DAYS:
+        raw = raw[-DAYS:]
+    return [0] * (DAYS - len(raw)) + raw
 
 
-def cosine(a, b):
+def cos_sim(a, b):
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     if na <= 0.0 or nb <= 0.0:
@@ -76,15 +86,15 @@ def cosine(a, b):
     return sum(x * y for x, y in zip(a, b)) / (na * nb)
 
 
-def log_slope(days, window):
-    """Least-squares slope of log(visits + 1) over the last `window` days."""
+def slope(days, window):
+    """Least-squares slope of log1p(visits) over the trailing window."""
     seg = days[-window:]
     n = len(seg)
     if n < 2:
         return 0.0
-    xs = list(range(n))
-    ys = [math.log1p(float(x)) for x in seg]
-    mx = sum(xs) / float(n)
+    xs = range(n)
+    ys = [math.log1p(float(v)) for v in seg]
+    mx = (n - 1) / 2.0
     my = sum(ys) / float(n)
     den = sum((x - mx) ** 2 for x in xs)
     if den <= 0.0:
@@ -93,7 +103,7 @@ def log_slope(days, window):
 
 
 def features(game):
-    days = series(game)
+    days = daily(game)
     peak = float(max(days)) or 1.0
     visits = float(game.get("visits") or 0)
     favorites = float(game.get("favorites") or 0)
@@ -102,27 +112,27 @@ def features(game):
     last = float(days[-1])
     mean3 = sum(days[-3:]) / 3.0
     total = float(sum(days)) or 1.0
-    before = float(max(days[:10])) or 1.0
-    history = float(sum(1 for x in days if x > 0)) / DAYS
+    head = float(max(days[:10])) or 1.0
+    live = float(sum(1 for v in days if v > 0)) / DAYS
     tail4 = (sum(days[-4:]) + 1.0) / (total + 1.0)
     return {
-        "cos": cosine([x / peak for x in days], BREAKOUT_SHAPE),
+        "cos": cos_sim([v / peak for v in days], CANON),
         "L": math.log1p(max(last, mean3)),
         "tail": tail4,
-        "g6": log_slope(days, 6),
-        "g3": log_slope(days, 3),
+        "g6": slope(days, 6),
+        "g3": slope(days, 3),
         "vol": math.log1p(visits) / 8.0,
         "relmax": last / peak,
         "favr": math.log1p(1000.0 * favorites / visits) if visits > 0 else 0.0,
         "ses": session / 10.0,
         "age": math.log1p(release) / 3.0,
-        "exc": math.log1p(last) - math.log1p(before),
+        "exc": math.log1p(last) - math.log1p(head),
         "fav": math.log1p(favorites / release),
-        "hist": history,
+        "hist": live,
     }
 
 
-def percentiles(rows, key):
+def percentile_ranks(rows, key):
     n = len(rows)
     if n <= 1:
         return [0.5] * n
@@ -134,41 +144,35 @@ def percentiles(rows, key):
     return out
 
 
-def week_strength(games):
-    """Median (last three days / first three) over settled games.
-
-    Settled means 25,000 visits or more and at least 45 days old, so a launch
-    ramp cannot skew the read of the platform's drift.  Practice: 0.76 (nothing)
-    to 1.35 (viral).
-    """
-    ratios = []
-    fallback = []
+def drift(games):
+    """Median tail3/head3 over settled games."""
+    settled = []
+    everything = []
     for game in games:
-        days = series(game)
-        if sum(1 for x in days if x > 0) < DAYS:
+        days = daily(game)
+        if sum(1 for v in days if v > 0) < DAYS:
             continue
-        start = float(sum(days[:3]))
-        if start <= 0.0:
+        head = float(sum(days[:3]))
+        if head <= 0.0:
             continue
-        ratio = float(sum(days[-3:])) / start
-        fallback.append(ratio)
+        ratio = float(sum(days[-3:])) / head
+        everything.append(ratio)
         if int(game.get("visits") or 0) >= ELIGIBLE_VISITS and \
-                int(game.get("days_since_release") or 0) >= 45:
-            ratios.append(ratio)
-    if len(ratios) < 10:
-        ratios = fallback
-    if not ratios:
-        return DEFAULT_STRENGTH
-    ratios.sort()
-    return ratios[len(ratios) // 2]
+                int(game.get("days_since_release") or 0) >= SETTLED_AGE:
+            settled.append(ratio)
+    pool = settled if len(settled) >= 10 else everything
+    if not pool:
+        return DEFAULT_DRIFT
+    pool.sort()
+    return pool[len(pool) // 2]
 
 
-def picks_wanted(strength):
-    if strength < GATE_EMPTY:
+def wanted(d):
+    if d < GATE_EMPTY:
         return PICKS_EMPTY
-    if strength < GATE_QUIET:
+    if d < GATE_QUIET:
         return PICKS_QUIET
-    if strength < GATE_VIRAL:
+    if d < GATE_VIRAL:
         return PICKS_NORMAL
     return PICKS_VIRAL
 
@@ -179,12 +183,12 @@ def rank_snapshot(snapshot):
     if not eligible:
         return []
 
-    want = picks_wanted(week_strength(games))
+    want = wanted(drift(games))
     if want <= 0:
         return []
 
     rows = [features(g) for g in eligible]
-    cols = {key: percentiles(rows, key) for key in WEIGHTS}
+    cols = {key: percentile_ranks(rows, key) for key in WEIGHTS}
 
     scored = []
     for i in range(len(rows)):
@@ -205,8 +209,7 @@ def rank_snapshot(snapshot):
             break
 
     if not picks:
-        for _, idx in scored[:1]:
-            picks.append(str(eligible[idx]["id"]))
+        picks.append(str(eligible[scored[0][1]]["id"]))
     return picks
 
 
@@ -233,9 +236,9 @@ def main(argv):
             ranked = rank_snapshot(snapshot)
         except Exception:
             ranked = []
-        payload = json.dumps({"ranked": ranked}, separators=(",", ":"))
+        body = json.dumps({"ranked": ranked}, separators=(",", ":"))
         with open(os.path.join(dst, name[:-3] + ".out"), "w", encoding="utf-8") as out:
-            out.write(payload)
+            out.write(body)
             out.write("\n")
     return 0
 
