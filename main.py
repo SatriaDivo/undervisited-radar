@@ -1,305 +1,221 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank eligible games (visits < 25000) most likely to
-break 100,000 visits within 30 days of the snapshot.
+"""Undervisited Radar: rank the next Roblox breakout.
 
-Reads <input_dir>/<id>.in, writes <output_dir>/<id>.out = {"ranked": [id, ...]}.
-
-Pure stdlib, deterministic, runs well under the 100 ms/snapshot budget.
+CLI: main.py <input_dir> <output_dir>
+Reads /input/<id>.in, writes /output/<id>.out as {"ranked": [...]}.
+Stdlib only, deterministic, no randomness.
 """
-import sys
-import os
+
 import json
 import math
-from bisect import bisect_right
+import os
+import sys
 
-# Target growth curve the simulation's breakouts tend to trace (14 points).
+VISITS_CAP = 25000
+FAV_FLOOR = 60
+SETTLED_VISITS = 25000
+SETTLED_AGE = 45
+MAX_PICKS = 10
 CURVE = [47, 56, 66, 86, 110, 144, 146, 168, 194, 266, 406, 532, 640, 829]
+CURVE_N = len(CURVE)
+CURVE_MAG = math.sqrt(sum(float(c) * c for c in CURVE))
 
-# Weights, fixed from practice.
+# Ablation weights validated on the LOO practice set (entry2 base + cos_all 4.896).
 WEIGHTS = {
-    "cos_all": 4.90,
-    "cos_live": 2.27,
-    "lvl": 2.03,
-    "g_life": 1.46,
-    "sess": 0.15,
-    "tail": 2.30,
-    "stay2": 0.50,
-    "active": 0.70,
-    "young": 0.00,
-    "r7": 1.38,
-    "mono": 2.13,
-    "lvl_abs": 1.46,
+    "cos_all": 4.896,
+    "cos_live": 2.271,
+    "lvl": 2.030,
+    "g_life": 1.456,
+    "sess": 0.151,
+    "tail": 2.301,
+    "stay2": 1.716,
+    "active": 0.705,
+    "young": 0.245,
+    "r7": 1.378,
+    "accel": 0.454,
+    "mono": 2.133,
+    "lvl_abs": 1.460,
+    "tot": 1.367,
 }
 
-SETTLED_VISITS = 25000
-ELIGIBLE_VISITS = 25000
-FAVORITES_FLOOR = 60
-MAX_PICKS = 10
+FEATURES = ("cos_all", "cos_live", "lvl", "g_life", "sess", "tail", "stay2",
+            "active", "young", "r7", "accel", "mono", "lvl_abs", "tot")
 
 
-def _mean(xs):
-    if not xs:
+def mean(vals):
+    if not vals:
         return 0.0
-    return sum(xs) / float(len(xs))
+    return sum(vals) / len(vals)
 
 
-def _median(xs):
-    if not xs:
-        return 0.0
-    s = sorted(xs)
-    n = len(s)
-    m = n // 2
-    if n % 2 == 1:
-        return float(s[m])
-    return (s[m - 1] + s[m]) / 2.0
+def safe_div(numer, denom):
+    return numer / denom if denom > 1e-9 else 0.0
 
 
-def resample14(arr):
-    """Linear-resample arr to exactly 14 points (endpoints preserved)."""
-    m = len(arr)
-    if m == 14:
-        return [float(v) for v in arr]
-    if m == 0:
-        return [0.0] * 14
+def resample(series, n):
+    """Linear resample of a non-empty series to n points."""
+    m = len(series)
+    if m == n:
+        return list(series)
     if m == 1:
-        return [float(arr[0])] * 14
+        return [series[0]] * n
     out = []
-    last = m - 1
-    for i in range(14):
-        pos = i * last / 13.0
+    for i in range(n):
+        pos = i * (m - 1) / (n - 1)
         lo = int(math.floor(pos))
-        if lo >= last:
-            out.append(float(arr[last]))
-            continue
-        hi = lo + 1
+        hi = min(lo + 1, m - 1)
         frac = pos - lo
-        out.append(arr[lo] * (1.0 - frac) + arr[hi] * frac)
+        out.append(series[lo] * (1.0 - frac) + series[hi] * frac)
     return out
 
 
-def cosine(a, b):
-    """Cosine similarity of two equal-length vectors; 0.0 if either is zero."""
-    n = len(a)
-    if n == 0 or n != len(b):
+def cosine(a, b, mag_b):
+    mag_a = math.sqrt(sum(float(x) * x for x in a))
+    if mag_a <= 0.0 or mag_b <= 0.0:
         return 0.0
-    dot = 0.0
-    na = 0.0
-    nb = 0.0
-    for i in range(n):
-        x = a[i]
-        y = b[i]
-        dot += x * y
-        na += x * x
-        nb += y * y
-    if na <= 0.0 or nb <= 0.0:
-        return 0.0
-    return dot / (math.sqrt(na) * math.sqrt(nb))
+    dot = sum(float(x) * y for x, y in zip(a, b))
+    return dot / (mag_a * mag_b)
 
 
-def stage1_pick_count(games):
-    """Week thermometer: settled-game decay ratio R -> number of picks."""
+def monotone_share(daily):
+    if len(daily) < 2:
+        return 0.0
+    rising = sum(1 for i in range(1, len(daily)) if daily[i] > daily[i - 1])
+    return rising / (len(daily) - 1)
+
+
+def settled_thermometer(games):
+    """Fraction of settled games (visits>=25000, age>=45) whose
+    mean(last3)/max(1,mean(first3)) sits under each drift threshold."""
     ratios = []
     for g in games:
-        visits = g.get("visits", 0)
-        dsr = g.get("days_since_release", 0)
-        if visits >= SETTLED_VISITS and dsr >= 45:
-            daily = g.get("daily_visits") or []
-            if len(daily) >= 3:
-                first = _mean(daily[:3])
-                last = _mean(daily[-3:])
-                ratios.append(last / max(1.0, first))
-    if ratios:
-        R = _median(ratios)
-    else:
-        R = 1.0
-    if R < 0.85:
-        picks = 0
-    elif R < 0.99:
-        picks = 2
-    elif R < 1.25:
-        picks = 4
-    else:
-        picks = 10
-    if picks > 0 and picks < 2:
-        picks = 2
-    return picks, R
+        if g["visits"] < SETTLED_VISITS or g["days_since_release"] < SETTLED_AGE:
+            continue
+        dv = g["daily_visits"]
+        ratios.append(mean(dv[-3:]) / max(1.0, mean(dv[:3])))
+    if not ratios:
+        return 0.0, 0.0, 0.0
+    n = len(ratios)
+    below = lambda t: sum(1 for r in ratios if r < t) / n
+    return below(0.85), below(0.99), below(1.25)
 
 
-def features(g, med_last):
-    daily = g.get("daily_visits") or []
-    n = len(daily)
-    d14 = resample14(daily)
+def picks_for_week(b85, b99, b125):
+    """Settled thermometer -> number of picks.
 
-    # cos_all: shape vs target curve.
-    cos_all = cosine(d14, CURVE)
-
-    # cos_live: from the first day with any visits, to the end.
-    start = 0
-    while start < 14 and d14[start] <= 0:
-        start += 1
-    if start >= 14:
-        cos_live = 0.0
-    else:
-        cos_live = cosine(d14[start:], CURVE[start:])
-
-    # lvl: last-day level relative to the snapshot-wide median last day.
-    last_raw = daily[-1] if daily else 0
-    last_val = float(last_raw)
-    lvl = math.log1p(last_val) / max(1e-9, math.log1p(med_last))
-
-    # g_life: recent span vs early span.
-    if n >= 3:
-        g_life = _mean(daily[-3:]) / max(1.0, _mean(daily[:3]))
-    else:
-        g_life = 1.0
-
-    sess = float(g.get("avg_session_min", 0.0)) / 20.0
-
-    if n >= 1:
-        tail = _mean(daily[-4:]) / max(1.0, _mean(daily))
-    else:
-        tail = 0.0
-
-    visits = g.get("visits", 0)
-    stay2 = float(g.get("favorites", 0)) / max(1.0, float(visits))
-
-    if n > 0:
-        lead = 0
-        while lead < n and daily[lead] <= 0:
-            lead += 1
-        active = (n - lead) / 14.0
-    else:
-        active = 0.0
-
-    young = 1.0 if g.get("days_since_release", 0) <= 30 else 0.0
-
-    if n >= 7:
-        r7 = _mean(daily[-7:]) / max(1.0, _mean(daily[:7]))
-    elif n >= 2:
-        r7 = _mean(daily[-min(7, n):]) / max(1.0, _mean(daily[:min(7, n)]))
-    else:
-        r7 = 1.0
-
-    ups = 0
-    pairs = 0
-    for i in range(1, n):
-        pairs += 1
-        if daily[i] > daily[i - 1]:
-            ups += 1
-    mono = (ups / float(pairs)) if pairs > 0 else 0.0
-
-    lvl_abs = math.log1p(last_val) / 20.0
-
-    return {
-        "cos_all": cos_all,
-        "cos_live": cos_live,
-        "lvl": lvl,
-        "g_life": g_life,
-        "sess": sess,
-        "tail": tail,
-        "stay2": stay2,
-        "active": active,
-        "young": young,
-        "r7": r7,
-        "mono": mono,
-        "lvl_abs": lvl_abs,
-    }
+    The three band fractions are monotone (b85 <= b99 <= b125); the 50th
+    percentile of the settled drift ratio falls in the first band whose
+    fraction reaches 0.5, and that band sets the pick count.
+    """
+    if b85 >= 0.5:
+        return 0
+    if b99 >= 0.5:
+        return 2
+    if b125 >= 0.5:
+        return 4
+    return 10
 
 
-def percentiles(values):
-    """For each value, fraction of the list whose value is <= it."""
-    n = len(values)
-    if n == 0:
-        return []
-    ordered = sorted(values)
-    out = []
-    for v in values:
-        c = bisect_right(ordered, v)
-        out.append(c / float(n))
-    return out
-
-
-def rank_snapshot(snap):
-    games = snap.get("games") or []
-    pick_count, _R = stage1_pick_count(games)
-    if pick_count <= 0:
+def score_case(snapshot):
+    games = snapshot.get("games", [])
+    b85, b99, b125 = settled_thermometer(games)
+    n_picks = picks_for_week(b85, b99, b125)
+    if n_picks == 0:
         return []
 
-    # Candidates: eligible games only (visits < 25000).
-    candidates = [g for g in games if g.get("visits", 0) < ELIGIBLE_VISITS]
+    candidates = []
+    for g in games:
+        if g["visits"] >= VISITS_CAP:
+            continue
+        daily = list(g.get("daily_visits") or [])
+        if len(daily) < 14:
+            daily = [0] * (14 - len(daily)) + daily
+        last = daily[-1] if daily else 0
+        first3 = daily[:3]
+        last3 = daily[-3:]
+        last4 = daily[-4:]
+        last7 = daily[-7:]
+        first7 = daily[:7]
+        after3 = daily[3:]
+
+        g_life = mean(last3) / max(1.0, mean(first3))
+        r7 = mean(last7) / max(1.0, mean(first7))
+        accel = mean(last3) / max(1.0, mean(after3))
+
+        cos_all = cosine(resample(daily, CURVE_N), CURVE, CURVE_MAG)
+        live_daily = [v for v in daily if v > 0]
+        if live_daily:
+            cos_live = cosine(resample(live_daily, CURVE_N), CURVE, CURVE_MAG)
+        else:
+            cos_live = 0.0
+
+        visits = g["visits"]
+        favs = g.get("favorites", 0) or 0
+        feats = {
+            "cos_all": cos_all,
+            "cos_live": cos_live,
+            "lvl": 0.0,
+            "g_life": g_life,
+            "sess": (g.get("avg_session_min", 0) or 0) / 20.0,
+            "tail": mean(last4) / max(1.0, mean(daily)),
+            "stay2": favs / max(1, visits),
+            "active": (14 - sum(1 for v in daily if v == 0)) / 14.0,
+            "young": 1.0 if g["days_since_release"] <= 30 else 0.0,
+            "r7": r7,
+            "accel": accel,
+            "mono": monotone_share(daily),
+            "lvl_abs": math.log1p(last) / 20.0,
+            "tot": math.log1p(visits) / 11.0,
+            "_last": last,
+        }
+        feats["id"] = g["id"]
+        feats["favs"] = favs
+        candidates.append(feats)
+
     if not candidates:
         return []
 
-    # Snapshot-wide median of last-day visits over candidates.
-    lasts = [float((g.get("daily_visits") or [0])[-1]) if (g.get("daily_visits") or [0]) else 0.0
-             for g in candidates]
-    med_last = _median(lasts)
+    median_last = sorted(c["_last"] for c in candidates)
+    n = len(candidates)
+    mid = n // 2
+    median_last = median_last[mid] if n % 2 else (median_last[mid - 1] + median_last[mid]) / 2.0
+    for c in candidates:
+        c["lvl"] = math.log1p(c["_last"]) / max(1e-9, math.log1p(median_last))
 
-    feat_rows = [features(g, med_last) for g in candidates]
-    keys = list(WEIGHTS.keys())
+    # Percentile of every feature among all candidates (count(values <= v) / n).
+    for f in FEATURES:
+        vals = sorted(c[f] for c in candidates)
+        for c in candidates:
+            v = c[f]
+            c[f + "_pct"] = sum(1 for x in vals if x <= v) / n
 
-    # Per-feature percentile within the candidate set.
-    pct = {}
-    for k in keys:
-        col = [row[k] for row in feat_rows]
-        pct[k] = percentiles(col)
-
-    # Favorites floor.
-    scored = []
-    for i, g in enumerate(candidates):
-        if g.get("favorites", 0) < FAVORITES_FLOOR:
+    ranked = []
+    for c in candidates:
+        if c["favs"] < FAV_FLOOR:
             continue
-        s = 0.0
-        for k in keys:
-            s += WEIGHTS[k] * pct[k][i]
-        scored.append((s, str(g.get("id", ""))))
+        score = sum(WEIGHTS[f] * c[f + "_pct"] for f in FEATURES)
+        ranked.append((-score, c["id"]))
 
-    # Sort by score descending, tie-break id ascending.
-    scored.sort(key=lambda t: (-t[0], t[1]))
-
-    picks = [gid for _s, gid in scored[:pick_count]]
-    # Cap and de-duplicate defensively (ids are unique by contract).
-    seen = set()
-    out = []
-    for gid in picks:
-        if gid in seen:
-            continue
-        seen.add(gid)
-        out.append(gid)
-        if len(out) >= MAX_PICKS:
-            break
-    return out
-
-
-def process(in_dir, out_dir):
-    try:
-        names = sorted(os.listdir(in_dir))
-    except OSError:
-        return
-    for name in names:
-        if not name.endswith(".in"):
-            continue
-        base = name[:-3]
-        in_path = os.path.join(in_dir, name)
-        try:
-            with open(in_path, "r", encoding="utf-8") as fh:
-                snap = json.load(fh)
-        except (OSError, ValueError):
-            snap = {"games": []}
-        ranked = rank_snapshot(snap)
-        out_path = os.path.join(out_dir, base + ".out")
-        with open(out_path, "w", encoding="utf-8") as fh:
-            json.dump({"ranked": ranked}, fh)
+    ranked.sort()
+    return [gid for _, gid in ranked[:n_picks]]
 
 
 def main(argv):
     if len(argv) < 3:
         sys.stderr.write("usage: main.py <input_dir> <output_dir>\n")
         return 2
-    in_dir = argv[1]
-    out_dir = argv[2]
+    in_dir, out_dir = argv[1], argv[2]
     os.makedirs(out_dir, exist_ok=True)
-    process(in_dir, out_dir)
+    for name in sorted(os.listdir(in_dir)):
+        if not name.endswith(".in"):
+            continue
+        cid = name[:-3]
+        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        picks = score_case(snapshot)
+        with open(os.path.join(out_dir, cid + ".out"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ranked": picks}, separators=(",", ":")))
+            fh.write("\n")
     return 0
 
 
