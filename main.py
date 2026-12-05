@@ -245,21 +245,25 @@ def rank_snapshot(data):
             "f": features(g, med_last),
         })
 
-    pool = [r for r in rows if r["fav"] >= FAVORITES_FLOOR]
-    if not pool:
-        pool = rows
-
-    n = len(pool)
-    pct = {k: [0.0] * n for k in WEIGHTS}
+    # Percentiles are computed over ALL candidates (visits < SETTLED_VISITS),
+    # before the favourites floor is applied. The floor then only selects which
+    # rows are eligible to be picked, keeping each row's original index so the
+    # score still reads the percentile derived from the full candidate set.
+    n_all = len(rows)
+    pct = {}
     for key in WEIGHTS:
-        pct[key] = percentile_map([r["f"][key] for r in pool])
+        pct[key] = percentile_map([r["f"][key] for r in rows])
+
+    pool_idx = [i for i, r in enumerate(rows) if r["fav"] >= FAVORITES_FLOOR]
+    if not pool_idx:
+        pool_idx = list(range(n_all))
 
     scored = []
-    for idx, r in enumerate(pool):
+    for i in pool_idx:
         s = 0.0
         for key, w in WEIGHTS.items():
-            s += w * pct[key][idx]
-        scored.append((-s, r["id"]))
+            s += w * pct[key][i]
+        scored.append((-s, rows[i]["id"]))
 
     scored.sort()
     limit = min(picks, MAX_PICKS)
