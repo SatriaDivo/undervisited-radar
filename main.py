@@ -285,10 +285,16 @@ def read_games(path):
 
 
 def main(argv):
-    if len(argv) < 3:
-        sys.stderr.write("usage: main.py <input_dir> <output_dir>\n")
-        return 2
-    in_dir, out_dir = argv[1], argv[2]
+    # Grader (make.fun) runs `python3 -P -s main.py` with NO argv and passes
+    # the directories via env. Use env when present, fall back to argv only
+    # for local manual runs.
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if not in_dir or not out_dir:
+        if len(argv) < 3:
+            sys.stderr.write("usage: main.py <input_dir> <output_dir>\n")
+            return 2
+        in_dir, out_dir = argv[1], argv[2]
     os.makedirs(out_dir, exist_ok=True)
 
     names = sorted(os.listdir(in_dir))
